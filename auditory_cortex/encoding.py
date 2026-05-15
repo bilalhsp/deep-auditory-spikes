@@ -161,6 +161,7 @@ class TRF:
         lmbdas = np.logspace(-5, 15, 21)
         lmbda_score = np.zeros(((len(lmbdas), num_channels)))
         size_of_chunk = int(len(mapping_set) / num_folds)
+        trf_model = GpuTRF(tmin, tmax, sfreq, alpha=1.0)
 
         for r in range(num_folds):
             logger.info(f"\n For fold={r}: ")
@@ -172,15 +173,14 @@ class TRF:
 
             train_x, train_y = self.dataset_assembler.get_training_data(stim_ids=train_set)
             val_x, val_y = self.dataset_assembler.get_training_data(stim_ids=val_set)
-            for i, lmbda in enumerate(lmbdas):
-
-                trf_model = GpuTRF(
-                    tmin, tmax, sfreq, alpha=lmbda,
-                    )
-                trf_model.fit(X=train_x, y=train_y, n_offset=self.dataset_assembler.n_offset)
-
-                # save validation score for lmbda..
-                lmbda_score[i] += trf_model.score(X=val_x, y=val_y, n_offset=self.dataset_assembler.n_offset)
+            lmbda_score += trf_model.score_lambdas(
+                train_x=train_x,
+                train_y=train_y,
+                val_x=val_x,
+                val_y=val_y,
+                lmbdas=lmbdas,
+                n_offset=self.dataset_assembler.n_offset,
+            )
 
         lmbda_score /= num_folds
         max_lmbda_score = np.max(lmbda_score, axis=0)
@@ -349,10 +349,7 @@ class GpuTRF(nl.encoding.TRF):
         elif isinstance(alpha, list) or (isinstance(alpha, np.ndarray) and alpha.ndim == 1):
             # self.alpha = alpha
             self.n_alphas = len(alpha)
-            for i in range(self.n_alphas):
-                self.models = [LinearModel(alpha=alp) for alp in alpha]
-            # this is redundant, just to pass the first model to the parent class
-            self.model = self.models[0]
+            self.model = LinearModel(alpha=alpha)
         else:
             raise ValueError(f"Invalid alpha value={alpha}")
         super().__init__(
@@ -360,6 +357,80 @@ class GpuTRF(nl.encoding.TRF):
             estimator=self.model,
             n_jobs=1, show_progress=True
             )
+
+    def _delay_concat(self, X, y=None, n_offset=0):
+        """Return concatenated delayed predictors, and optionally targets."""
+        X_delayed, y_delayed = [], []
+        y_iter = [None] * len(X) if y is None else y
+
+        for xx, yy in zip(X, y_iter):
+            X_tmp, y_tmp = self._delay_and_reshape(xx, yy)
+            X_delayed.append(X_tmp[n_offset:])
+            if y is not None:
+                y_delayed.append(y_tmp)
+
+        X_delayed = np.concatenate(X_delayed, axis=0)
+        if y is None:
+            return X_delayed
+
+        y_delayed = np.concatenate(y_delayed, axis=0)
+        return X_delayed, y_delayed
+
+    def score_lambdas(self, train_x, train_y, val_x, val_y, lmbdas, n_offset=0):
+        """Score ridge penalties while reusing the delayed design matrix.
+
+        This is equivalent to fitting one TRF per lambda, but each fold only
+        builds the delayed matrix and X'X once.
+        """
+        X_train, y_train = self._delay_concat(train_x, train_y, n_offset=n_offset)
+        X_val = self._delay_concat(val_x, n_offset=n_offset)
+        y_val = np.concatenate(val_y, axis=0)
+
+        X_train = cp.asarray(X_train)
+        y_train = cp.asarray(y_train)
+        X_val = cp.asarray(X_val)
+        y_val = cp.asarray(y_val)
+
+        if getattr(self, "normalize_X", True):
+            X_mean = X_train.mean(axis=0, keepdims=True)
+            X_std = X_train.std(axis=0, keepdims=True) + 1e-6
+            X_train = (X_train - X_mean) / X_std
+            X_val = (X_val - X_mean) / X_std
+
+        if getattr(self, "center_y", False):
+            y_mean = y_train.mean(axis=0, keepdims=True)
+            y_train = y_train - y_mean
+        else:
+            y_mean = 0
+
+        X_train_t = X_train.T
+        n_samples = X_train.shape[0]
+        XtX = X_train_t @ X_train
+        XtY = X_train_t @ y_train
+        del X_train_t, X_train, y_train
+
+        d = XtX.shape[0]
+        diag = cp.diag_indices(d)
+        y_val_mean = y_val.mean(axis=0, keepdims=True)
+        ss_tot = cp.sum((y_val - y_val_mean) ** 2, axis=0)
+        scores = []
+
+        for lmbda in lmbdas:
+            A = XtX.copy()
+            A[diag[0], diag[1]] += n_samples * lmbda
+            beta = cp.linalg.solve(A, XtY)
+            pred = X_val @ beta + y_mean
+            ss_res = cp.sum((y_val - pred) ** 2, axis=0)
+            score = 1 - ss_res / ss_tot
+            score = cp.where(ss_tot == 0, cp.where(ss_res == 0, 1.0, 0.0), score)
+            scores.append(score)
+            del A, beta, pred, ss_res, score
+
+        scores = cp.stack(scores, axis=0)
+        scores = cp.asnumpy(scores)
+        del X_val, y_val, XtX, XtY, y_val_mean, ss_tot
+        cp.get_default_memory_pool().free_all_blocks()
+        return scores
 
     def fit(self, X, y, n_offset):
         """Given the input data, fits TRF model. Precisely, for each trial
@@ -379,14 +450,7 @@ class GpuTRF(nl.encoding.TRF):
         self.n_targets_ = y[0].shape[1]
         self.n_models = None
         
-        X_delayed, y_delayed = [], []
-        for xx, yy in zip(X, y):
-            X_tmp, y_tmp = self._delay_and_reshape(xx, yy)
-            X_delayed.append(X_tmp[n_offset:])
-            y_delayed.append(y_tmp)
-        
-        X_delayed = np.concatenate(X_delayed, axis=0)  # (samples, features)
-        y_delayed = np.concatenate(y_delayed, axis=0)  # (samples, targets)
+        X_delayed, y_delayed = self._delay_concat(X, y, n_offset=n_offset)
 
         # === Normalize features (per feature dimension) ===
         if getattr(self, "normalize_X", True):
@@ -401,11 +465,7 @@ class GpuTRF(nl.encoding.TRF):
         else:
             self.y_mean_ = None
 
-        if self.n_alphas == 1:
-            self.model.fit(X_delayed, y_delayed)
-        else:
-            for i in range(self.n_alphas):
-                self.models[i].fit(X_delayed, y_delayed[:,i])
+        self.model.fit(X_delayed, y_delayed)
         return self
     
     def predict(self, X, n_offset=0):
@@ -430,24 +490,12 @@ class GpuTRF(nl.encoding.TRF):
                 X_tmp = (X_tmp - self.X_mean_) / self.X_std_
             X_delayed.append(X_tmp[n_offset:])
             
-        if self.n_alphas == 1:
-            y_pred = []
-            for xx in X_delayed:
-                yp = self.model.predict(xx)
-                if getattr(self, "center_y", False):
-                    yp += self.y_mean_
-                y_pred.append(yp)
-        else:
-            y_pred = [[] for _ in range(len(X_delayed))]
-            for xi, xx in enumerate(X_delayed):
-                for i in range(self.n_alphas):
-                    # y_pred[xi].append(self.models[i].predict(xx))
-                    yp = self.models[i].predict(xx)
-                    if getattr(self, "center_y", False):
-                        yp += self.y_mean_[:, i]
-                    y_pred[xi].append(yp)
-                    # y_pred.append()
-                y_pred[xi] = np.stack(y_pred[xi], axis=1)
+        y_pred = []
+        for xx in X_delayed:
+            yp = self.model.predict(xx)
+            if getattr(self, "center_y", False):
+                yp += self.y_mean_
+            y_pred.append(yp)
         return y_pred
     
     def score(self, X, y, n_offset=0):
@@ -473,15 +521,10 @@ class GpuTRF(nl.encoding.TRF):
             # for fitting multiple layers at the same time, this will almost never happen.
             return self.model.coef_.reshape(self.n_models, self.X_feats_, self._ndelays, self.n_targets_)
         else:
-            if self.n_alphas ==1:	
-                weights = self.model.coef_.reshape(self.X_feats_, self._ndelays, self.n_targets_)
-                return weights
-            else:
-                coef = []
-                biases = []
-                for i in range(self.n_alphas):
-                    coef.append(self.models[i].coef_.reshape(self.X_feats_, self._ndelays))
-                return np.stack(coef, axis=-1)
+            weights = self.model.coef_
+            if weights.ndim == 1:
+                return weights.reshape(self.X_feats_, self._ndelays)
+            return weights.reshape(self.X_feats_, self._ndelays, self.n_targets_)
             
     @coef_.setter
     def coef_(self, value):
@@ -510,8 +553,8 @@ class LinearModel:
 
     def predict(self, X):
         # X = self.adjust_for_bias(X)
-        X = cp.array(X)
-        pred = np.matmul(X, self.Beta)
+        X = cp.asarray(X)
+        pred = cp.matmul(X, self.Beta)
         return cp.asnumpy(pred)
     
     
@@ -545,14 +588,41 @@ class LinearModel:
         d = X.shape[2]
         m = X.shape[1]
 
-        # Create identity matrix and zero out the bias term (last diagonal entry)
-        I = module.eye(d)
-        # I[-1, -1] = 0  # Do not regularize the bias term
+        Xt = X.transpose((0, 2, 1))
+        XtX = module.matmul(Xt, X)
+        XtY = module.matmul(Xt, y)
+        diag = module.diag_indices(d)
+        alpha = module.asarray(lmbda, dtype=X.dtype)
 
-        A = module.matmul(X.transpose((0, 2, 1)), X) + m * lmbda * I
-        B = module.matmul(X.transpose((0, 2, 1)), y)
+        if alpha.ndim == 1 and alpha.size > 1:
+            if y.ndim == 1:
+                y = y[:, None]
+                XtY = module.matmul(Xt, y)
+            if alpha.size != y.shape[-1]:
+                raise ValueError(
+                    f"Expected one lambda per target, got {alpha.size} lambdas "
+                    f"for {y.shape[-1]} targets."
+                )
+            if XtX.shape[0] != 1:
+                raise ValueError("Per-target lambdas require a single design matrix.")
 
-        return module.linalg.solve(A, B).squeeze()
+            beta = module.empty((d, y.shape[-1]), dtype=X.dtype)
+            alpha_host = cp.asnumpy(alpha) if module is cp else np.asarray(alpha)
+            XtX_base = XtX[0]
+            XtY_base = XtY[0]
+            for alp in np.unique(alpha_host):
+                target_ids = np.flatnonzero(alpha_host == alp)
+                A = XtX_base.copy()
+                A[diag[0], diag[1]] += module.asarray(m * alp, dtype=A.dtype)
+                B = XtY_base[:, target_ids]
+                beta[:, target_ids] = module.linalg.solve(A, B)
+        else:
+            A = XtX.copy()
+            A[:, diag[0], diag[1]] += module.asarray(m * alpha, dtype=A.dtype)
+            B = XtY
+            beta = module.linalg.solve(A, B).squeeze()
+
+        return beta
     
     @property
     def coef_(self):
@@ -567,4 +637,3 @@ class LinearModel:
         """Sets the coefficients of the linear map."""
         self.Beta = cp.asarray(value)
 	
-
